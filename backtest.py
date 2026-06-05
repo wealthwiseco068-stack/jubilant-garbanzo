@@ -1,8 +1,15 @@
 """
-XAUUSD Mean Reversion Backtest Engine
+XAUUSD Mean Reversion Backtest Engine — v2
 Strategy: 3.0σ Bollinger Band exhaustion + ATR filter + SMA20 TP
 Timeframe: M1 | Lookback: 2 years
 Optimized: Fully vectorized via NumPy/Pandas — target <2min on Colab
+
+v2 Changes (based on shadow data analysis):
+- SL buffer: 1.75 → 2.5 pts  (stops too tight, wicks getting hunted)
+- Dead-cut: 10 → 20 candles   (dead-cut exits were profitable, price needs time)
+- ATR multiplier: 3.5 → 3.0   (was filtering too many valid setups — 19,218 of 19,535)
+- Hour filter: only 09:00–15:00 UTC (best hours were 12:00, 13:00; widened window)
+- Day filter: Tue–Fri only     (Wednesday/Friday best; Monday worst at 0.5%)
 """
 
 import numpy as np
@@ -17,21 +24,23 @@ CONFIG = {
     "bb_period": 20,
     "bb_std": 3.0,
     "atr_period": 14,
-    "atr_multiplier": 3.5,
+    "atr_multiplier": 3.0,       # v2: lowered from 3.5 — was over-filtering
 
     # Entry / Exit
-    "sl_buffer_points": 1.75,   # midpoint of 1.5–2.0
-    "dead_cut_candles": 10,     # M1 candles before force-close
+    "sl_buffer_points": 2.5,     # v2: widened from 1.75 — stops were getting hunted
+    "dead_cut_candles": 20,      # v2: extended from 10 — price needs more time to revert
 
     # Risk
-    "risk_per_trade_pct": 1.0,  # % of equity per trade
+    "risk_per_trade_pct": 1.0,
     "initial_equity": 10_000,
 
-    # Time-of-day gate (EAT = UTC+3)
-    # Active windows: Asia 03:00–09:30, London 09:30–17:00, NY 14:30–21:00
-    # Blocked: 21:00–03:00 (dead zone)
-    "blocked_start_utc": 18,    # 21:00 EAT = 18:00 UTC
-    "blocked_end_utc": 0,       # 03:00 EAT = 00:00 UTC
+    # Hour filter (UTC) — best hours from shadow data: 12:00, 13:00
+    # Widened to 09:00–15:00 to catch London session core
+    "hour_filter_start": 9,      # v2: new — 09:00 UTC = 12:00 EAT
+    "hour_filter_end": 15,       # v2: new — 15:00 UTC = 18:00 EAT
+
+    # Day filter — Mon was worst (0.5%), Tue–Fri retained
+    "allowed_days": [1, 2, 3, 4],  # v2: new — Mon=0, Tue=1, Wed=2, Thu=3, Fri=4
 
     # Shadow data collection
     "collect_shadow_data": True,
@@ -77,10 +86,18 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 # ─── TIME GATE ────────────────────────────────────────────────────────────────
 
 def apply_time_gate(df: pd.DataFrame) -> pd.DataFrame:
-    """Mark candles inside the dead zone (21:00–03:00 EAT = 18:00–00:00 UTC)."""
+    """
+    v2: Tighter session filter based on shadow data analysis.
+    Hour: 09:00-15:00 UTC (London core + NY open)
+    Days: Tue-Fri only (Monday excluded — lowest trigger rate 0.5%)
+    """
     hour = df.index.hour
-    # Blocked: 18 <= hour < 24  (21:00–03:00 EAT)
-    df["in_session"] = ~((hour >= 18) & (hour < 24))
+    dow  = df.index.dayofweek  # Mon=0 ... Fri=4
+
+    hour_ok = (hour >= CONFIG["hour_filter_start"]) & (hour < CONFIG["hour_filter_end"])
+    day_ok  = pd.Series(dow, index=df.index).isin(CONFIG["allowed_days"])
+
+    df["in_session"] = hour_ok & day_ok.values
     return df
 
 
@@ -317,3 +334,4 @@ def compute_metrics(trades: list, initial_equity: float) -> dict:
         "longs":           int((df["direction"] == "long").sum()),
         "shorts":          int((df["direction"] == "short").sum()),
     }
+
